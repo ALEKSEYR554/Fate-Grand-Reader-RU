@@ -947,10 +947,13 @@ screen war_select():
                     text_color "#befbff"
                 # Whole main story (Singularities, Pseudo-Singularities,
                 # Lostbelts, Ordeal Call) for offline play, one war at a
-                # time; already-downloaded wars are skipped.
-                textbutton "Download story (offline)":
-                    action Function(vn_start_story_download)
-                    text_color "#befbff"
+                # time; already-downloaded wars are skipped. Not on web:
+                # the batch runs in a worker thread, and renpy.fetch is
+                # main-thread only -- download wars one by one instead.
+                if not renpy.variant("web"):
+                    textbutton "Download story (offline)":
+                        action Function(vn_start_story_download)
+                        text_color "#befbff"
                 textbutton "Quit" action Quit(confirm=False)
 
 
@@ -1230,7 +1233,11 @@ screen war_selectMainStory(target_id):
                             color "#888888"
                 else:
                     textbutton "Download war":
-                        action Function(vn_start_war_download, chapter_war_id)
+                        # Web: no worker thread (renpy.fetch is main-thread
+                        # only). Return a marker; the flow jumps to the
+                        # web_download_war label, which downloads on the
+                        # main thread and comes back to the list.
+                        action (Function(vn_start_war_download, chapter_war_id) if not renpy.variant("web") else [SetVariable("vn_web_dl_war_id", chapter_war_id), Return("web_download")])
                         text_color "#befbff"
                 # Export this war's source lines ({L-id: text}) for
                 # translation in an external tool. Works from the data files

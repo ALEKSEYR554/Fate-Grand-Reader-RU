@@ -1,11 +1,19 @@
 import http.client
 import json
 import os
-import ssl
+import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from urllib.error import HTTPError, URLError
+
+try:
+    import ssl
+except ImportError:
+    # Web (Emscripten) has no _ssl: the browser owns TLS (renpy.fetch),
+    # so the urllib SSL contexts below are never built there.
+    ssl = None
 
 from cache import CacheManager
 from fgo_parser import parse_script_text
@@ -61,6 +69,23 @@ class AtlasAPI:
         self._ssl_context = self._build_ssl_context()
         self._fallback_ssl_context = None
         self._bgm_index = None
+        # Per-thread Keep-Alive connections (threading.local), one per
+        # (scheme, host, port, ssl context). A thread never shares a socket
+        # with another, so no cross-thread use of one connection.
+        self._thread_local = threading.local()
+        # Guards the one-time caches (war list, BGM index, fallback SSL
+        # context) so 4-6 pool workers do not each download+parse
+        # nice_bgm.json / nice_war.json in parallel.
+        self._data_lock = threading.Lock()
+        # URLs that answered 404/410 this session (SE/voice probing hits the
+        # same missing URL for every war). A 404 on Atlas is stable, so
+        # re-probing it is pure overhead (a TLS handshake per miss).
+        self._missing_urls = set()
+        # Optional throttle callback for real HTTP requests, set by the
+        # downloader (vn_war_download.rpy). Called once per actual network
+        # request inside _http_get_once -- NOT per api.* call, so cache hits
+        # are instant and the 8 probes inside get_se_path are throttled too.
+        self._net_throttle = None
         # Parsed nice_war.json, held for the session (get_api() keeps one AtlasAPI), and the
         # per-war chapter lists built off it. See get_war_list / get_war_chapters.
         self._war_list_cache = None
@@ -72,6 +97,8 @@ class AtlasAPI:
         self.offline = bool(AtlasAPI.config.get("offline", False))
 
     def _build_ssl_context(self):
+        if ssl is None:
+            return None
         try:
             import certifi
 
@@ -80,13 +107,16 @@ class AtlasAPI:
             return ssl.create_default_context()
 
     def _build_fallback_ssl_context(self):
-        if self._fallback_ssl_context is None:
-            self._fallback_ssl_context = ssl._create_unverified_context()
-        return self._fallback_ssl_context
+        if ssl is None:
+            return None
+        with self._data_lock:
+            if self._fallback_ssl_context is None:
+                self._fallback_ssl_context = ssl._create_unverified_context()
+            return self._fallback_ssl_context
 
     def _is_certificate_error(self, exc: URLError) -> bool:
         reason = getattr(exc, "reason", exc)
-        if isinstance(reason, ssl.SSLCertVerificationError):
+        if ssl is not None and isinstance(reason, ssl.SSLCertVerificationError):
             return True
         return "CERTIFICATE_VERIFY_FAILED" in str(reason)
 
@@ -97,6 +127,118 @@ class AtlasAPI:
             url = url + "?" + urllib.parse.urlencode(params)
         return url
 
+    def _get_conn(self, scheme: str, host: str, port: int, ssl_context):
+        """A Keep-Alive connection for this thread, or a fresh one.
+
+        urllib.request.urlopen() opens a new socket + full TLS handshake per
+        request (it always sends Connection: close). On a phone that is one
+        handshake per file and per Range chunk -- the main cost of a war
+        download. http.client keeps the socket open, so the 2nd..Nth request
+        on it skips TCP + TLS entirely. Keyed per thread (threading.local),
+        per host and per SSL context (primary vs fallback)."""
+        conns = getattr(self._thread_local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._thread_local.conns = conns
+        key = (scheme, host, port, id(ssl_context))
+        conn = conns.get(key)
+        if conn is None:
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=20, context=ssl_context)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=20)
+            conns[key] = conn
+        return conn, key
+
+    def _drop_conn(self, key):
+        conns = getattr(self._thread_local, "conns", None)
+        if not conns:
+            return
+        conn = conns.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _is_ssl_cert_exc(self, exc) -> bool:
+        if ssl is None:
+            return False
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return True
+        return "CERTIFICATE_VERIFY_FAILED" in str(exc)
+
+    def _http_get_once(self, url: str, headers: dict, ssl_context):
+        """One HTTP(S) GET over a (possibly reused) Keep-Alive connection,
+        following up to 5 redirects. Returns (status, resp_headers, body,
+        truncated). Atlas closes idle Keep-Alive sockets, so a reuse that
+        hits a dead socket (RemoteDisconnected / SSLError WRONG_VERSION_NUMBER
+        / reset / broken pipe) is retried once on a fresh connection."""
+        current_url = url
+        for _ in range(5):  # up to 5 redirects
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname
+            port = parsed.port or (443 if scheme == "https" else 80)
+            path = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+
+            resp = None
+            key = None
+            for sock_try in range(2):
+                conn, key = self._get_conn(scheme, host, port, ssl_context)
+                try:
+                    if self._net_throttle is not None:
+                        self._net_throttle()
+                    conn.request("GET", path, headers=headers)
+                    resp = conn.getresponse()
+                    break
+                except (OSError, http.client.BadStatusLine):
+                    # Dead idle socket (server closed it) or a reset: drop it
+                    # and try once on a fresh connection.
+                    self._drop_conn(key)
+                    if sock_try == 1:
+                        raise
+                except Exception:
+                    self._drop_conn(key)
+                    raise
+
+            status = resp.status
+            resp_headers = resp.headers
+
+            if status in (301, 302, 303, 307, 308):
+                loc = resp_headers.get("Location")
+                try:
+                    resp.read()  # drain the body to keep the socket reusable
+                except Exception:
+                    self._drop_conn(key)
+                if resp_headers.get("Connection", "").lower() == "close":
+                    self._drop_conn(key)
+                if not loc:
+                    return status, resp_headers, b"", False
+                current_url = urllib.parse.urljoin(current_url, loc)
+                continue
+
+            truncated = False
+            try:
+                body = resp.read()
+            except http.client.IncompleteRead as exc:
+                body = exc.partial or b""
+                truncated = True
+                self._drop_conn(key)  # a cut socket never goes back in the pool
+                return status, resp_headers, body, truncated
+            except Exception:
+                self._drop_conn(key)
+                raise
+
+            if resp_headers.get("Connection", "").lower() == "close":
+                self._drop_conn(key)
+            return status, resp_headers, body, truncated
+
+        return 508, {}, b"", False
+
     def _request_bytes(self, url: str) -> bytes | None:
         # Offline mode (toggled from the reader's Settings): skip the network entirely. Cached data
         # still loads via fetch_json/fetch_text/get_cached_asset; anything not cached simply fails.
@@ -105,6 +247,36 @@ class AtlasAPI:
             return None
 
         self.last_error = ""
+        # Web (Emscripten): sockets/urllib do not work in the browser, so
+        # every fetch goes through renpy.fetch, which runs on the main
+        # thread and honours CORS (Atlas sends Access-Control-Allow-Origin:
+        # *). No Range/resume here: fetch returns the whole body or raises,
+        # so a truncated download is retried from scratch. Main thread
+        # only -- on web the download worker must not call this (see
+        # vn_war_download.rpy); a worker-thread call fails closed.
+        # (In a .py module renpy.variant/renpy.fetch live in renpy.exports,
+        # not on the renpy package itself.)
+        # No custom headers: a non-safelisted header (e.g. User-Agent)
+        # forces the browser to send a CORS preflight OPTIONS request, and
+        # Atlas answers preflights with 400/401, so the fetch is blocked.
+        # A plain GET with no extra headers is a simple request -- no
+        # preflight -- and Atlas' Access-Control-Allow-Origin: * lets it
+        # through.
+        if renpy is not None and renpy.exports.variant("web"):
+            import threading
+            if threading.current_thread() is not threading.main_thread():
+                self.last_error = "Web fetch called from a worker thread for %s" % url
+                return None
+            for attempt in range(5):
+                try:
+                    return renpy.exports.fetch(url, timeout=120, result="bytes")
+                except Exception as exc:
+                    self.last_error = "Fetch failed for %s: %s" % (url, exc)
+                    if attempt == 4:
+                        return None
+                    time.sleep(0.3)
+            return None
+
         # Atlas' static host truncates large downloads at random points
         # (IncompleteRead after 45 KB .. 1 MB of a ~1.4 MB figure). Resume the
         # remainder with an HTTP Range header instead of restarting the whole
@@ -113,92 +285,128 @@ class AtlasAPI:
         # plain 200, Content-Range total for a 206) and the body is only
         # returned once that many bytes are in hand -- a read() that ends
         # early without raising must not be mistaken for a complete file.
+        #
+        # Transport: Keep-Alive via _http_get_once (one TLS handshake per
+        # thread per host, not per file -- urllib opened a fresh socket +
+        # handshake for every request and every Range chunk), gzip for text
+        # (JSON/.txt compress 4-8x; PNG/MP3 are already compressed and get
+        # no Content-Encoding from the server), and a 404 cache so SE/voice
+        # probing does not re-handshake the same missing URL for every war.
+        if url in self._missing_urls:
+            return None
+
         data = b""
         total = None
+        allow_gzip = True
+        ssl_ctx = self._ssl_context
+
         for attempt in range(40):
             if attempt > 0:
-                time.sleep(0.3)
-            headers = {"User-Agent": "RenPy FGO Wars Reader"}
+                # Short pause on resume (the socket is usually already open
+                # now, so no fresh handshake to wait for); a little longer
+                # when nothing is in hand yet.
+                time.sleep(0.05 if len(data) > 0 else 0.2)
+
             ranged = len(data) > 0
+            headers = {
+                "User-Agent": "RenPy FGO Wars Reader",
+                "Connection": "keep-alive",
+                # A byte Range only lines up with Content-Length on the
+                # identity encoding -- a gzipped Range is the compressed
+                # bytes, not the file bytes -- so gzip is only asked for on
+                # the first (unranged) attempt, and turned off for good once
+                # a gzipped body is ever cut short.
+                "Accept-Encoding": "gzip, deflate" if (allow_gzip and not ranged) else "identity",
+            }
             if ranged:
                 headers["Range"] = "bytes=%d-" % len(data)
-            request = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(request, timeout=60, context=self._ssl_context) as response:
-                    status = response.status
-                    if ranged and status == 200:
-                        # Server ignored Range; this body restarts from byte 0.
-                        data = b""
-                        total = None
-                    if status == 206:
-                        # Verify the resumed body really starts where we left
-                        # off: a CDN edge that restarts from byte 0 (or serves
-                        # a different range) would otherwise silently corrupt
-                        # the file while the length still adds up.
-                        cr = response.headers.get("Content-Range") or ""
-                        range_start = None
-                        if cr.startswith("bytes "):
-                            try:
-                                range_part, total_part = cr[6:].split("/", 1)
-                                range_start = int(range_part.split("-", 1)[0])
-                                if total is None:
-                                    total = int(total_part)
-                            except ValueError:
-                                range_start = None
-                        if range_start is not None and range_start != len(data):
-                            if range_start == 0:
-                                data = b""
-                            else:
-                                continue
-                    if total is None:
-                        if status == 200:
-                            try:
-                                total = int(response.headers.get("Content-Length"))
-                            except (TypeError, ValueError):
-                                total = None
-                        if total is None and status == 206:
-                            try:
-                                total = len(data) + int(response.headers.get("Content-Length"))
-                            except (TypeError, ValueError):
-                                total = None
-                    try:
-                        chunk = response.read()
-                    except http.client.IncompleteRead as exc:
-                        chunk = exc.partial or b""
-                        if total is None and exc.expected is not None:
-                            total = len(data) + exc.expected if ranged else exc.expected
-                    data += chunk
-                    if total is not None and len(data) >= total:
-                        return data
-                    if total is None:
-                        return data
-                    # Total known but short: resume on the next attempt.
-            except http.client.IncompleteRead:
-                if attempt == 39:
-                    self.last_error = "Download truncated for %s" % url
-                    raise
-                continue
-            except HTTPError as exc:
-                self.last_error = f"Atlas Academy returned HTTP {exc.code} for {url}"
-                return None
-            except URLError as exc:
-                if self._is_certificate_error(exc):
-                    try:
-                        with urllib.request.urlopen(
-                            request,
-                            timeout=60,
-                            context=self._build_fallback_ssl_context(),
-                        ) as response:
-                            return response.read()
-                    except (HTTPError, URLError, OSError) as retry_exc:
-                        self.last_error = f"SSL certificate verification failed for {url}: {retry_exc}"
-                        return None
 
-                self.last_error = f"Unable to reach Atlas Academy: {exc.reason}"
-                return None
+            try:
+                status, resp_headers, chunk, truncated = self._http_get_once(url, headers, ssl_ctx)
             except OSError as exc:
+                if self._is_ssl_cert_exc(exc) and ssl_ctx is not self._build_fallback_ssl_context():
+                    # Cert problem (e.g. an old Android trust store): retry
+                    # the whole fetch unverified instead of failing the file.
+                    ssl_ctx = self._build_fallback_ssl_context()
+                    continue
+                if attempt < 3 and len(data) > 0:
+                    continue
                 self.last_error = f"Network error while contacting Atlas Academy: {exc}"
                 return None
+
+            if status >= 400:
+                if status in (404, 410):
+                    self._missing_urls.add(url)
+                self.last_error = f"Atlas Academy returned HTTP {status} for {url}"
+                return None
+
+            encoding = (resp_headers.get("Content-Encoding") or "").lower().strip()
+
+            if ranged and status == 200:
+                # Server ignored Range; this body restarts from byte 0.
+                data = b""
+                total = None
+
+            if status == 206:
+                # Verify the resumed body really starts where we left
+                # off: a CDN edge that restarts from byte 0 (or serves
+                # a different range) would otherwise silently corrupt
+                # the file while the length still adds up.
+                cr = resp_headers.get("Content-Range") or ""
+                range_start = None
+                if cr.startswith("bytes "):
+                    try:
+                        range_part, total_part = cr[6:].split("/", 1)
+                        range_start = int(range_part.split("-", 1)[0])
+                        if total is None and total_part != "*":
+                            total = int(total_part)
+                    except ValueError:
+                        range_start = None
+                if range_start is not None and range_start != len(data):
+                    if range_start == 0:
+                        data = b""
+                    else:
+                        continue
+
+            if total is None:
+                cl = resp_headers.get("Content-Length")
+                if cl is not None:
+                    try:
+                        cl_int = int(cl)
+                        total = (len(data) + cl_int) if status == 206 else cl_int
+                    except (TypeError, ValueError):
+                        total = None
+
+            # A gzipped 200 that was cut short cannot be resumed (the Range
+            # would address compressed bytes): drop it and refetch plain.
+            if encoding in ("gzip", "deflate") and truncated:
+                data = b""
+                total = None
+                allow_gzip = False
+                continue
+
+            data += chunk
+
+            complete = (not truncated) if total is None else (len(data) >= total)
+            if complete:
+                if encoding == "gzip":
+                    try:
+                        return zlib.decompress(data, 16 + zlib.MAX_WBITS)
+                    except zlib.error:
+                        data = b""
+                        total = None
+                        allow_gzip = False
+                        continue
+                if encoding == "deflate":
+                    try:
+                        return zlib.decompress(data)
+                    except zlib.error:
+                        data = b""
+                        total = None
+                        allow_gzip = False
+                        continue
+                return data
+            # Total known but short: resume on the next attempt.
         if data:
             self.last_error = "Download incomplete for %s" % url
             raise http.client.IncompleteRead(data, total)
@@ -241,34 +449,43 @@ class AtlasAPI:
         # The export is ~41 MB and json.loads on it costs ~0.3 s. get_export_war scans it, so
         # the chapter-select screen would pay that on every war the user browses. Hold the
         # parsed list on the instance; force_refresh still goes back through fetch_json.
+        # Double-checked locking: without it, 4-6 pool workers starting the
+        # asset stage all see _war_list_cache is None and each downloads +
+        # parses the export in parallel.
         if self._war_list_cache is not None and not force_refresh:
             return self._war_list_cache
 
-        url = self._build_url(self.EXPORT_WAR_LIST_PATH)
-        data = self.fetch_json(url, force_refresh)
-        if data:
-            self._war_list_cache = data
-            if force_refresh:
-                # A refreshed export can move quests about, and chapter indices are positional.
-                self._chapter_cache = {}
-                self._rerun_cache = None
-        return data
+        with self._data_lock:
+            if self._war_list_cache is not None and not force_refresh:
+                return self._war_list_cache
+            url = self._build_url(self.EXPORT_WAR_LIST_PATH)
+            data = self.fetch_json(url, force_refresh)
+            if data:
+                self._war_list_cache = data
+                if force_refresh:
+                    # A refreshed export can move quests about, and chapter indices are positional.
+                    self._chapter_cache = {}
+                    self._rerun_cache = None
+            return data
 
     def get_bgm_index(self, force_refresh: bool = False):
         if self._bgm_index is not None and not force_refresh:
             return self._bgm_index
 
-        url = self._build_url(self.EXPORT_BGM_LIST_PATH)
-        data = self.fetch_json(url, force_refresh)
-        if not data:
-            return {}
+        with self._data_lock:
+            if self._bgm_index is not None and not force_refresh:
+                return self._bgm_index
+            url = self._build_url(self.EXPORT_BGM_LIST_PATH)
+            data = self.fetch_json(url, force_refresh)
+            if not data:
+                return {}
 
-        self._bgm_index = {
-            item.get("fileName"): item.get("audioAsset")
-            for item in data
-            if item.get("fileName") and item.get("audioAsset")
-        }
-        return self._bgm_index
+            self._bgm_index = {
+                item.get("fileName"): item.get("audioAsset")
+                for item in data
+                if item.get("fileName") and item.get("audioAsset")
+            }
+            return self._bgm_index
 
     def get_export_war(self, war_id: int, force_refresh: bool = False):
         war_list = self.get_war_list(force_refresh=force_refresh)

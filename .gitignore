@@ -12,3 +12,4 @@ game/war_downloads.json
 game/assets/se/
 save_dump.txt
 progressive_download.txt
+*.keystore

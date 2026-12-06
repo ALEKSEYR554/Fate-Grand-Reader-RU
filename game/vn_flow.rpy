@@ -599,6 +599,9 @@ label war_list_refresh:
     if _return == "refetch":
         jump war_list_refresh
 
+    if _return == "web_download":
+        jump web_download_war
+
     if not selected_war_id:
         jump start
 
@@ -656,6 +659,13 @@ label play_war:
                 $ renpy.pause(0.1, hard=True)
                 python:
                     phase_nodes = api.load_script_nodes(phase_script.get("script"))
+                    if phase_nodes is not None and renpy.variant("web"):
+                        # Web only: fetch this phase's character figures now
+                        # (cached ones are instant), so no sprite stalls
+                        # the dialogue mid-phase. Runs under the loading
+                        # screen. PC/Android download all figures up front
+                        # with the war, so they skip this.
+                        vn_preload_phase_charas(phase_nodes, api, selected_war_id)
                 hide screen loading_screen
 
                 if phase_nodes is None:

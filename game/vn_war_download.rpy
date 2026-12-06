@@ -28,6 +28,9 @@ default vn_dl_error = ""
 default vn_dl_finished = True
 default vn_dl_ok = False
 default vn_dl_notified = False
+# Web only: the war the web_download_war label is downloading (set by the
+# Download button before jumping there).
+default vn_web_dl_war_id = 0
 # Story batch ("Download story"): how many story wars, how many done,
 # and whether the running download is a batch (vs a single war).
 default vn_dl_queue_total = 0
@@ -60,10 +63,13 @@ init -10 python:
     # Parallel fetches per war (scripts + assets). The Atlas static host
     # truncates connections when hammered, so request *starts* stay
     # rate-limited (see _wd_throttle); the win is overlapping the downloads.
-    # Android: sequential (1 worker). Parallel fetches on a mobile link make
-    # Atlas truncate connections more often, and a file that fails after its
-    # retries is skipped -- so on Android run one file at a time.
-    _WD_WORKERS = 1 if ("ANDROID_PRIVATE" in _wd_os.environ
+    # Android: 4 workers. One at a time was too slow (a Lostbelt took hours:
+    # each asset pays a full TLS handshake + Atlas' truncation/resume, and
+    # sequential means that latency is paid in full for every file). 4 is
+    # far below the 12 that made Atlas drop connections and skip files, and
+    # the 40-attempt retry in _request_bytes still stands -- a file is only
+    # skipped after 40 consecutive failures, so no-skip is kept.
+    _WD_WORKERS = 4 if ("ANDROID_PRIVATE" in _wd_os.environ
                         or "ANDROID_ARGUMENT" in _wd_os.environ) else 6
 
     # The full main story, by war id (Singularities, Pseudo-Singularities,
@@ -196,7 +202,14 @@ init -10 python:
     # held while waiting and the actual downloads overlap freely.
     _WD_RATE_LOCK = _wd_threading.Lock()
     _WD_LAST_CALL = [0.0]
-    _WD_RATE_INTERVAL = 0.2
+    # 0.05 s between real HTTP requests (~20/sec across the pool). The old
+    # 0.2 s throttled _wd_call() -- i.e. per api.* call, not per network
+    # request -- so cached files waited 0.2 s for nothing while the 8
+    # probes inside get_se_path() went unthrottled. Now the throttle lives
+    # in the transport (api._net_throttle, called per real request in
+    # _http_get_once), and with Keep-Alive there is no fresh TLS handshake
+    # per request, so the server is not hammered at this rate.
+    _WD_RATE_INTERVAL = 0.05
 
     def _wd_throttle():
         while True:
@@ -210,21 +223,24 @@ init -10 python:
 
     def _wd_call(fn, *args):
         """Call an AtlasAPI fetch, retrying transient network failures (e.g.
-        IncompleteRead on ~1 MB figures) up to 5 times with backoff, and
-        throttling request starts to ~5/second so Atlas does not truncate
-        the connection. Returns None when it keeps failing; the caller skips
-        that file instead of aborting the whole war. Safe to call from any
-        of the pool threads: the throttle is lock-protected and the fetch
-        itself uses only per-call state (each URL maps to its own cache
-        file, and the parser is a pure function)."""
-        for attempt in range(5):
-            _wd_throttle()
+        IncompleteRead on ~1 MB figures) up to 2 times with backoff.
+        Returns None when it keeps failing; the caller skips that file
+        instead of aborting the whole war. Only 2 attempts here on purpose:
+        _request_bytes already retries up to 40 times with Range-resume
+        inside, so 5 attempts here used to mean up to 5 x 40 = 200 tries
+        per file. The rate limit is NOT applied here anymore -- it lives in
+        the transport (api._net_throttle), so cache hits are instant and
+        every real HTTP request (including the probes inside get_se_path)
+        is throttled. Safe to call from any of the pool threads: the
+        fetch itself uses only per-call state (each URL maps to its own
+        cache file, and the parser is a pure function)."""
+        for attempt in range(2):
             try:
                 return fn(*args)
             except Exception:
-                if attempt == 4:
+                if attempt == 1:
                     return None
-                _wd_time.sleep(1.0 * (2 ** attempt))
+                _wd_time.sleep(1.0)
         return None
 
     def _wd_fetch_script(api, cache, url):
@@ -248,6 +264,8 @@ init -10 python:
     def _wd_fetch_asset(api, cache, task):
         """One asset (pool task): fetch it, return ([rel paths], done units).
         A chara counts as 2 units (figure + svtScript); everything else 1.
+        On the web build chara tasks are never created -- figures load
+        per-phase during playback (vn_preload_phase_charas) instead.
         Never raises and never touches the store."""
         kind, ident = task
         units = 2 if kind == "chara" else 1
@@ -284,6 +302,79 @@ init -10 python:
             pass
         return ([], units)
 
+    def vn_preload_phase_charas(phase_nodes, api, war_id):
+        """Download the character figures (and svtScript offsets) this phase
+        uses, so they are on disk before the dialogue starts. Called from
+        play_war right after the phase script loads, while the "Loading
+        phase..." screen is still up. Figures already in the cache are
+        skipped (no network). Figures fetched here are added to the war's
+        download manifest (when the war is marked downloaded) so "Delete
+        war" removes them again. Best-effort: a figure that fails to
+        download is left for the on-demand fetch in get_character_path when
+        its chara_set node plays (the sprite then pops in late instead of
+        aborting the phase). Respects api.offline -- in offline mode nothing
+        is fetched and missing figures simply stay hidden.
+        """
+        if not phase_nodes or api is None:
+            return
+        assets = {"backgrounds": set(), "charas": set(), "bgms": set(),
+                  "images": set(), "ses": set()}
+        _wd_collect_from_nodes(phase_nodes, assets)
+        charas = sorted(assets["charas"])
+        if not charas:
+            return
+        new_rels = []
+        for chara_id in charas:
+            try:
+                path = api.get_character_path(chara_id)
+            except Exception:
+                path = None
+            try:
+                api.get_chara_script_offsets(chara_id)
+            except Exception:
+                pass
+            if not path:
+                continue
+            rel = _wd_rel(path)
+            if not rel:
+                continue
+            # Only a file actually on disk -- never an APK asset (those are
+            # pre-seeded and must not land in the manifest).
+            try:
+                full = _wd_os.path.join(api.cache.game_dir, rel)
+                if _wd_os.path.exists(full):
+                    new_rels.append(rel)
+            except Exception:
+                pass
+        if not new_rels:
+            return
+        # Record the figures in the war's manifest so "Delete war" cleans
+        # them up. Only when the war is marked downloaded; a war read
+        # without downloading gets no manifest entry.
+        try:
+            manifest = vn_load_war_downloads()
+            entry = manifest.get(str(war_id))
+            if entry and entry.get("downloaded"):
+                files = set(entry.get("files") or [])
+                added_bytes = 0
+                changed = False
+                for rel in new_rels:
+                    if rel in files:
+                        continue
+                    try:
+                        full = _wd_os.path.join(api.cache.game_dir, rel)
+                        added_bytes += _wd_os.path.getsize(full)
+                    except Exception:
+                        pass
+                    files.add(rel)
+                    changed = True
+                if changed:
+                    entry["files"] = sorted(files)
+                    entry["bytes"] = int(entry.get("bytes") or 0) + added_bytes
+                    vn_save_war_downloads(manifest)
+        except Exception:
+            pass
+
     def _wd_download_one(war_id, api):
         """Download one war: scripts in parallel, then assets in parallel.
         Returns True/False. Owns the per-war store.vn_dl_* progress vars
@@ -294,12 +385,24 @@ init -10 python:
         store = renpy.store
         war_id = int(war_id)
         cache = api.cache
+        # Web: renpy.fetch is main-thread only, so the worker pool cannot
+        # fetch here. This function runs on the main thread on web (see
+        # web_download_war) and fetches sequentially, yielding with
+        # renpy.pause(0) between files so the progress screen redraws.
+        # PC/Android keep the pool (worker thread).
+        is_web = renpy.variant("web")
         # Downloading is a deliberate network operation: lift offline mode
         # for this API object while the download runs, then restore it.
         # Without this, _request_bytes refuses every fetch and the download
         # can only record files that happen to be cached already.
         was_offline = bool(getattr(api, "offline", False))
         api.offline = False
+        # Throttle real HTTP requests (not api.* calls): _request_bytes
+        # calls this per actual network request inside _http_get_once, so
+        # cache hits are instant and the probes inside get_se_path() are
+        # throttled too. Restored in the finally below.
+        prev_throttle = getattr(api, "_net_throttle", None)
+        api._net_throttle = _wd_throttle
         store.vn_dl_war_id = war_id
         store.vn_dl_stage = "scripts"
         store.vn_dl_done = 0
@@ -342,13 +445,13 @@ init -10 python:
             assets = {"backgrounds": set(), "charas": set(), "bgms": set(),
                       "images": set(), "ses": set()}
             store.vn_dl_total = len(script_urls)
-            # Scripts in parallel: fetch + parse, merging assets as each
-            # finishes (as_completed, so the bar moves in completion order).
-            with _WD_Pool(max_workers=_WD_WORKERS) as pool:
-                futs = [pool.submit(_wd_fetch_script, api, cache, url) for url in script_urls]
-                for fut in _WD_completed(futs):
+            if is_web:
+                # Web: no pool (renpy.fetch is main-thread only). Fetch
+                # scripts one by one; renpy.pause(0) lets the progress
+                # screen redraw between files.
+                for url in script_urls:
                     try:
-                        rel, got = fut.result()
+                        rel, got = _wd_fetch_script(api, cache, url)
                     except Exception:
                         rel, got = None, None
                     if rel:
@@ -357,16 +460,39 @@ init -10 python:
                         for key in assets:
                             assets[key].update(got.get(key) or ())
                     store.vn_dl_done += 1
+                    renpy.pause(0)
+            else:
+                # Scripts in parallel: fetch + parse, merging assets as each
+                # finishes (as_completed, so the bar moves in completion order).
+                with _WD_Pool(max_workers=_WD_WORKERS) as pool:
+                    futs = [pool.submit(_wd_fetch_script, api, cache, url) for url in script_urls]
+                    for fut in _WD_completed(futs):
+                        try:
+                            rel, got = fut.result()
+                        except Exception:
+                            rel, got = None, None
+                        if rel:
+                            files.append(rel)
+                        if got:
+                            for key in assets:
+                                assets[key].update(got.get(key) or ())
+                        store.vn_dl_done += 1
 
             # Assets in parallel. One task per asset; a chara costs two
             # progress units (figure + svtScript) and the banner one more.
+            # On the web build, character figures are NOT downloaded here:
+            # they load per-phase during playback (vn_preload_phase_charas),
+            # so a web war download no longer pays for figures the reader
+            # may never reach. PC/Android keep the old behaviour (all
+            # figures up front).
             tasks = []
             if banner_url:
                 tasks.append(("banner", banner_url))
             for scene_id in sorted(assets["backgrounds"]):
                 tasks.append(("background", scene_id))
-            for chara_id in sorted(assets["charas"]):
-                tasks.append(("chara", chara_id))
+            if not renpy.variant("web"):
+                for chara_id in sorted(assets["charas"]):
+                    tasks.append(("chara", chara_id))
             for bgm_name in sorted(assets["bgms"]):
                 tasks.append(("bgm", bgm_name))
             for image_name in sorted(assets["images"]):
@@ -376,16 +502,27 @@ init -10 python:
             store.vn_dl_stage = "assets"
             store.vn_dl_done = 0
             store.vn_dl_total = sum(2 if kind == "chara" else 1 for kind, _ in tasks)
-            with _WD_Pool(max_workers=_WD_WORKERS) as pool:
-                futs = {pool.submit(_wd_fetch_asset, api, cache, t): t for t in tasks}
-                for fut in _WD_completed(futs):
-                    kind, _ident = futs[fut]
+            if is_web:
+                # Web: no pool. Fetch assets one by one on the main thread.
+                for kind, ident in tasks:
                     try:
-                        rels, units = fut.result()
+                        rels, units = _wd_fetch_asset(api, cache, (kind, ident))
                     except Exception:
                         rels, units = [], (2 if kind == "chara" else 1)
                     files.extend(r for r in rels if r)
                     store.vn_dl_done += units
+                    renpy.pause(0)
+            else:
+                with _WD_Pool(max_workers=_WD_WORKERS) as pool:
+                    futs = {pool.submit(_wd_fetch_asset, api, cache, t): t for t in tasks}
+                    for fut in _WD_completed(futs):
+                        kind, _ident = futs[fut]
+                        try:
+                            rels, units = fut.result()
+                        except Exception:
+                            rels, units = [], (2 if kind == "chara" else 1)
+                        files.extend(r for r in rels if r)
+                        store.vn_dl_done += units
 
             # Deduplicate, keep only files that actually exist, sum the size.
             seen = set()
@@ -409,6 +546,7 @@ init -10 python:
             return False
         finally:
             api.offline = was_offline
+            api._net_throttle = prev_throttle
 
     def vn_download_war(war_id, api=None):
         """Worker thread: download one war. Sets vn_dl_finished when done."""
@@ -612,3 +750,31 @@ init -10 python:
         else:
             renpy.notify(str(result))
         renpy.restart_interaction()
+
+# ------------------------------------------------------------------
+# Web download (main thread)
+# ------------------------------------------------------------------
+# On the web build renpy.fetch is main-thread only, so the download
+# worker thread cannot fetch. The Download button jumps here instead of
+# starting a worker: the download runs sequentially on the main thread,
+# and _wd_download_one yields with renpy.pause(0) between files so the
+# progress screen redraws. PC/Android keep the worker thread.
+label web_download_war:
+    $ store.vn_dl_war_id = int(vn_web_dl_war_id)
+    $ store.vn_dl_stage = "scripts"
+    $ store.vn_dl_done = 0
+    $ store.vn_dl_total = 0
+    $ store.vn_dl_error = ""
+    $ store.vn_dl_finished = False
+    $ store.vn_dl_ok = False
+    $ store.vn_dl_notified = False
+    show screen war_download_progress
+    $ _web_dl_ok = _wd_download_one(int(vn_web_dl_war_id), vn_get_war_api(int(vn_web_dl_war_id)))
+    $ store.vn_dl_finished = True
+    hide screen war_download_progress
+    if _web_dl_ok:
+        $ renpy.notify("War downloaded.")
+    else:
+        $ renpy.notify("Download failed: [vn_dl_error]")
+    # Back to the war list, which now shows the war as downloaded.
+    jump war_list_refresh
