@@ -8,7 +8,7 @@
     "include_sqlite": false,
     "layout": null,
     "name": "FGO Reader",
-    "numeric_version": 1,
+    "numeric_version": 2,
     "orientation": "sensorLandscape",
     "package": "ru.fatecustomwars.fgoreader",
     "permissions": [
@@ -20,5 +20,5 @@
     "update_always": true,
     "update_icons": true,
     "update_keystores": true,
-    "version": "1.0"
+    "version": "1.1"
 }

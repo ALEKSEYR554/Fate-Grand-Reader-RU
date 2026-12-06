@@ -2,7 +2,7 @@
 ## Added for the offline distribution; the upstream reader has no options.rpy.
 
 define config.name = _("FGO Reader")
-define config.version = "1.0-fuyuki-ru"
+define config.version = "1.1-fuyuki-ru"
 define build.name = "fgo-reader"
 define build.directory_name = "fgo-reader-1.0-fuyuki-ru"
 define config.save_directory = "fgo-reader"
