@@ -414,7 +414,10 @@ screen backlog_screen():
                     vbox:
                         spacing 2
                         if entry.get("speaker"):
-                            text entry.get("speaker") size 20 color "#9fc7ff" font "fonts/NotoSansCJKjp-Regular.otf" substitute False
+                            # Speaker name is translated at display time, like
+                            # the line below, so the RU toggle re-renders the
+                            # backlog in the other language.
+                            text vn_translate_speaker(entry.get("speaker")) size 20 color "#9fc7ff" font "fonts/NotoSansCJKjp-Regular.otf" substitute False
                         # Translate from the stored source at display time,
                         # so the RU toggle re-renders the whole backlog in
                         # the other language (entries recorded before the

@@ -49,6 +49,20 @@ def _inline_tag_markup(token: str):
         except Exception:
             n = 1
         return "―" * n  # [line N] = horizontal dash rule N units long (used as an em-dash)
+    if head == "servantname":
+        # [servantName 602900:Assassin of Paraíso:Mochizuki Chiyome] --
+        # id:hidden name:true name. The reader always shows the true name
+        # (last field), so the speaker resolves to the plain name
+        # "Mochizuki Chiyome" and hits the same speaker-name dictionary
+        # entry as a literal ＠Mochizuki Chiyome line. Without this the
+        # tag was stripped as an unknown command: ＠E：[servantName ...]
+        # gave an empty name plate, ＠[servantName ...] was cut at the
+        # first colon inside the tag, and inline mentions left a gap
+        # ("I am , and ...").
+        fields = stripped[len(parts[0]):].strip().split(":")
+        if len(fields) >= 2:
+            return fields[-1].strip().replace("{", "{{")
+        return ""
     if head.startswith("%"):
         return PLAYER_NAME
     if stripped.startswith("&") and ":" in stripped:

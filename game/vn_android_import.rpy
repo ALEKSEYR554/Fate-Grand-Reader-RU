@@ -122,18 +122,23 @@ init python:
         try:
             from jnius import autoclass
             docs = autoclass("android.provider.DocumentsContract")
+            # Document is a NESTED class: pyjnius exposes it only under its
+            # binary name with '$'. docs.Document does not exist and raised
+            # "type object 'android.provider.DocumentsContract' has no
+            # attribute 'Document'", which broke the whole folder import.
+            doc_cls = autoclass("android.provider.DocumentsContract$Document")
             tree_id = docs.getTreeDocumentId(tree_uri)
             children_uri = docs.buildChildDocumentsUriUsingTree(tree_uri, tree_id)
-            projection = [docs.Document.COLUMN_DOCUMENT_ID,
-                          docs.Document.COLUMN_DISPLAY_NAME,
-                          docs.Document.COLUMN_MIME_TYPE]
+            projection = [doc_cls.COLUMN_DOCUMENT_ID,
+                          doc_cls.COLUMN_DISPLAY_NAME,
+                          doc_cls.COLUMN_MIME_TYPE]
             cursor = content_resolver.query(children_uri, projection, None, None, None)
             if cursor is None:
                 return [], "could not list the folder"
             out = []
             try:
-                id_idx = cursor.getColumnIndex(docs.Document.COLUMN_DOCUMENT_ID)
-                name_idx = cursor.getColumnIndex(docs.Document.COLUMN_DISPLAY_NAME)
+                id_idx = cursor.getColumnIndex(doc_cls.COLUMN_DOCUMENT_ID)
+                name_idx = cursor.getColumnIndex(doc_cls.COLUMN_DISPLAY_NAME)
                 if not cursor.moveToFirst():
                     return [], None
                 while True:
